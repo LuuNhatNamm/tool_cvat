@@ -1,0 +1,7 @@
+FROM cvat/ui:v2.82.0
+USER root
+COPY plugin.js plugin.css pointpillars-demo.zip /usr/share/nginx/html/
+RUN sed -i 's|</head>|<link rel="stylesheet" href="/plugin-pointpillars.css"></head>|;s|</body>|<script defer src="/plugin-pointpillars.js"></script></body>|' /usr/share/nginx/html/index.html && mv /usr/share/nginx/html/plugin.css /usr/share/nginx/html/plugin-pointpillars.css && mv /usr/share/nginx/html/plugin.js /usr/share/nginx/html/plugin-pointpillars.js
+RUN sed -i 's/onSceneImageLoaded(e){/onSceneImageLoaded(e){window.ppDistanceCloud\&\&window.ppDistanceCloud(e);/' /usr/share/nginx/html/assets/cvat-ui*.js
+RUN sed -i 's/t.renderer.render(t.scene,t.camera)/window.ppScopeBefore\&\&window.ppScopeBefore(t),t.renderer.render(t.scene,t.camera),window.ppScopeAfter\&\&window.ppScopeAfter(t)/' /usr/share/nginx/html/assets/cvat-ui*.js
+USER 101

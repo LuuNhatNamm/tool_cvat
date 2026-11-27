@@ -1,0 +1,3 @@
+FROM local/pointpillars-runtime:2.82
+COPY server.py .
+CMD ["server.py"]

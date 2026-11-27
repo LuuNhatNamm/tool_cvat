@@ -1,0 +1,15 @@
+services:
+  model:
+    image: local/pointpillars-service:2.82
+    restart: unless-stopped
+    networks: [cvat]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: cvat_cvat
+      traefik.http.routers.pp-local.rule: "Host(`localhost`) && PathPrefix(`/pointpillars-local/`)"
+      traefik.http.routers.pp-local.entrypoints: web
+      traefik.http.services.pp-local.loadbalancer.server.port: 8194
+networks:
+  cvat:
+    external: true
+    name: cvat_cvat

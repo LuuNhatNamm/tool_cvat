@@ -1,0 +1,7 @@
+FROM python:3.10-slim
+RUN pip install --no-cache-dir numpy==1.26.4 opencv-python-headless==4.10.0.84 filelock fsspec networkx sympy typing_extensions jinja2
+RUN pip install --no-cache-dir --no-deps --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch==2.8.0+cpu
+WORKDIR /opt/pointpillars
+COPY model/ model/
+USER 65534:65534
+ENTRYPOINT ["python", "-u"]

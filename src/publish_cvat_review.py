@@ -13,6 +13,7 @@ from PIL import Image
 from cvat_bbox_agent import (AgentError, CVAT, JOB_ID, LABELS, MAX_BATCH_IMAGES, ROOT, box_points,
                             check_assignee, overlap)
 from extra_geometry import decode_mask, joint_indices
+from face_landmark50 import FACE_GROUPS, face_point_indices
 from local_annotation_review import PALETTE, VOID
 from polygon_geometry import editable_polygons
 
@@ -74,7 +75,7 @@ def label_map(cvat, mode="both", guideline=None):
         if (accepted != {kind} and (kind != "any" or "skeleton" in accepted)):
             raise AgentError(f"Kiểu shape của nhãn {name} chưa phù hợp.")
         if kind == "skeleton":
-            joint_indices(item)
+            (face_point_indices if name in FACE_GROUPS else joint_indices)(item)
     return labels
 
 
@@ -110,7 +111,8 @@ def extra_shapes(item, labels, guideline):
             raise AgentError(f"Polyline của nhãn {name} có tọa độ không hợp lệ.")
         elif kind == "skeleton":
             elements = candidate["elements"]
-            if points or Counter(p["label_id"] for p in elements) != Counter(joint_indices(label).keys()):
+            indices = (face_point_indices if name in FACE_GROUPS else joint_indices)(label)
+            if points or Counter(p["label_id"] for p in elements) != Counter(indices.keys()):
                 raise AgentError(f"Skeleton của nhãn {name} không khớp cấu trúc CVAT.")
             shape["elements"] = []
             for element in elements:
@@ -158,6 +160,7 @@ def prepare(folder, frames, labels, existing, mode="both", destination=None, gui
         existing_by_frame[shape["frame"]].append(shape)
     semantic_names = guideline.segmentation.values() if guideline else PALETTE
     semantic_ids = {labels[name]["id"] for name in semantic_names} if mode != "bbox" else set()
+    face_ids = {label["id"] for name, label in labels.items() if name in FACE_GROUPS}
     to_add, to_update, notes = [], [], []
     for number, item in items.items():
         if any(item[k] != frames[number][k] for k in ("width", "height", "name")):
@@ -167,11 +170,13 @@ def prepare(folder, frames, labels, existing, mode="both", destination=None, gui
         proposed = extra_shapes(item, labels, guideline)
         proposed_keys = {shape_key(shape) for shape in proposed}
         conflicting = {(shape["type"], shape["label_id"]) for shape in current if shape_key(shape) not in proposed_keys}
+        has_face_conflict = any(kind == "skeleton" and label_id in face_ids for kind, label_id in conflicting)
         for shape in proposed:
             key = shape_key(shape)
             if key in previous:
                 continue
-            if (shape["type"], shape["label_id"]) in conflicting:
+            if (shape["type"], shape["label_id"]) in conflicting or (
+                    has_face_conflict and shape["type"] == "skeleton" and shape["label_id"] in face_ids):
                 notes.append((number, "skip_existing_extra"))
             else:
                 to_add.append(shape)
@@ -242,7 +247,7 @@ def main():
         if not stream.isatty() and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--review", type=Path, default=ROOT / "semantic-review")
+    parser.add_argument("--review", type=Path, default=ROOT / "review-job-222-seg-refined")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     try:
@@ -253,7 +258,7 @@ def main():
         report = json.loads((args.review / "review.json").read_text(encoding="utf-8"))
         selected = [f["frame"] for f in report["frames"]]
         if not 1 <= len(selected) <= MAX_BATCH_IMAGES or any(n not in all_frames for n in selected):
-            raise AgentError("Bản review cần chứa từ 1 đến 10 ảnh thuộc job đã cấu hình.")
+            raise AgentError("Bản review cần chứa từ 1 đến 10 ảnh thuộc job 222.")
         frames = {n: all_frames[n] for n in selected}
         labels = label_map(cvat)
         endpoint = f"/api/jobs/{JOB_ID}/annotations/"

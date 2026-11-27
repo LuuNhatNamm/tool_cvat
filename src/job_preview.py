@@ -10,9 +10,12 @@ import numpy as np
 from PIL import Image
 
 from annotation_scope import bounds, ego_mask, filter_yolo
-from cvat_bbox_agent import YOLO_WEIGHTS, ROOT
+from cvat_bbox_agent import JOB_ID, SERVER, TASK_ID, YOLO_WEIGHTS, ROOT
 from drivable_area import AREA_LABELS, BOUNDARY_PROMPTS, DIVIDER_PROMPT, ROAD_PROMPT, driving_lanes
-from extra_geometry import HumanPose, centerlines, decode_mask, encode_mask, joint_indices, skeleton_edges
+from extra_geometry import (HUMANPOSE17, HumanPose, centerlines, decode_mask, encode_mask,
+                            humanpose17_indices, image_side_keypoints, joint_indices, numbered_pose, skeleton_edges)
+from face_landmark50 import FACE50_MODE, FACE_GROUPS, face_point_indices
+from hackathon_masks import GUIDELINE_NAME as HACKATHON_GUIDELINE, propose_masks
 from lane_markings import filter_double_white
 from local_annotation_review import CLASS_IDS, MODEL, SAM3_MODEL, VOID, Segmenter
 from polygon_geometry import MERGED_SURFACES, merged_surface_polygons, outlines
@@ -22,12 +25,14 @@ from yolo_bbox import COCO_LABELS, YoloDetector, intersection
 
 SAM3_BBOX = "sam3_bbox"
 SAM3_MIXED = "sam3_mixed"
-POSE_MODEL = ROOT / "models" / "yolo11n-pose.pt"
+POSE_MODEL = ROOT / "models" / "yolo11s-pose.pt"
+if not POSE_MODEL.is_file():
+    POSE_MODEL = ROOT / "models" / "yolo11n-pose.pt"
 
 
 def make_review(images, output, destination, mode, guideline, prompts, emit, *,
                 bbox_model=YOLO_WEIGHTS, sam3_model=SAM3_MODEL, pose_model=POSE_MODEL, labels=None,
-                semantic_model=MODEL):
+                semantic_model=MODEL, face=None):
     names = tuple(prompts)
     polygon_names = tuple(guideline.segmentation) if mode == SAM3_MIXED else names
     polygon_ids = {prompt: index for index, prompt in enumerate(polygon_names)}
@@ -61,15 +66,24 @@ def make_review(images, output, destination, mode, guideline, prompts, emit, *,
         emit("log", "Đang nạp SegFormer cho Polygon vegetation…")
         vegetation_model = Segmenter(semantic_model)
     pose_labels = guideline.extra.get("skeleton", {}).values()
-    joints = {name: joint_indices(labels[name]) for name in pose_labels}
+    facial_joints = {name: face_point_indices(labels[name]) for name in pose_labels if name in FACE_GROUPS}
+    if facial_joints and (face is None or facial_joints.keys() != FACE_GROUPS.keys()):
+        raise ValueError("Face Landmark 50 cần model và đủ 7 Skeleton.")
+    image_side_labels = {name for name in pose_labels if name not in FACE_GROUPS
+                         and (mode in (FACE50_MODE, HUMANPOSE17) or numbered_pose(labels[name]))}
+    joints = {name: (humanpose17_indices if name in image_side_labels else joint_indices)(labels[name])
+              for name in pose_labels if name not in FACE_GROUPS}
+    if joints:
+        emit("log", f"Đang nạp YOLO Pose {pose_model.name} cho Skeleton người…")
     pose = HumanPose(pose_model) if joints else None
+    use_ego = (destination["server"], destination["task"], destination["job"]) == (SERVER, TASK_ID, JOB_ID)
     frames, originals = [], {}
     for number, name, mime, data in images:
         emit("log", f"Đang xử lý frame CVAT {number}…")
         with Image.open(BytesIO(data)) as file:
             image = file.convert("RGB")
         width, height = image.size
-        ignored = ego_mask(width, height, number, False)
+        ignored = ego_mask(width, height, number, use_ego)
         surfaces = {}
         protected = ignored.copy() if merged_ids else None
         item = {"frame": number, "name": name, "width": width, "height": height,
@@ -86,7 +100,16 @@ def make_review(images, output, destination, mode, guideline, prompts, emit, *,
             road = np.zeros((height, width), dtype=bool) if area_prompts else None
             white = np.zeros_like(road) if area_prompts else None
             boundaries, divider_lines = [], []
-            for prompt, masks in detector.predict(image, inference_prompts, guideline.mask_min_score):
+            if guideline.source == HACKATHON_GUIDELINE:
+                predictions, removed = propose_masks(detector, image, inference_prompts, guideline.extra.get("mask", {}),
+                                                     guideline.mask_min_score)
+                if removed:
+                    message = f"Đã bỏ {removed} đề xuất người nằm trong thân xe buýt. Rà người đứng sát xe."
+                    item["issues"].append({"location": "Pedestrian / Bus", "reason": message})
+                    emit("log", f"Frame {number} · {message}")
+            else:
+                predictions = detector.predict(image, inference_prompts, guideline.mask_min_score)
+            for prompt, masks in predictions:
                 rectangle = prompt in guideline.bbox and mode in (SAM3_BBOX, SAM3_MIXED)
                 polygon = (prompt in guideline.segmentation and prompt not in area_prompts
                            and not (use_semantic_vegetation and prompt == vegetation_prompt)
@@ -168,18 +191,47 @@ def make_review(images, output, destination, mode, guideline, prompts, emit, *,
         if surfaces:
             item["polygons"].extend({"class_id": class_id, "points": points}
                                     for class_id, points in merged_surface_polygons(surfaces, protected))
-        if pose:
-            for keypoints in pose.predict(image):
-                for name, indices in joints.items():
+        if facial_joints:
+            points, reason = face.detect(image)
+            if reason:
+                item["issues"].append({"location": "Face Landmark 50", "reason": reason})
+            else:
+                for name, indices in facial_joints.items():
                     elements = []
                     for label_id, index in indices.items():
-                        x, y, confidence = keypoints[index]
+                        x, y = map(float, points[index])
+                        inside = 0 <= x < width and 0 <= y < height
+                        elements.append(dict(label_id=label_id,
+                                             points=[round(x, 2), round(y, 2)] if inside else [0, 0],
+                                             outside=not inside))
+                    item["extra_shapes"].append(dict(type="skeleton", label=name, points=[], elements=elements))
+                item["issues"].append({"location": "Face Landmark 50",
+                                       "reason": "Kiểm tra đúng người lái và trạng thái Visible/Occluded/Outside của từng điểm."})
+                recovery = getattr(face, "recovery", "")
+                if recovery:
+                    item["issues"].append({"location": "Face Landmark 50", "reason": recovery})
+                    emit("log", f"Frame {number} · {recovery}")
+        if pose:
+            predictions = list(pose.predict(image))
+            if image_side_labels and len(predictions) > 1:
+                item["issues"].append({"location": "person", "reason": "Có nhiều người. Cần xác định người lái trên CVAT."})
+                predictions = []
+            elif image_side_labels and not predictions:
+                item["issues"].append({"location": "person", "reason": "Model chưa tìm thấy người lái. Kiểm tra ảnh gốc."})
+            for keypoints in predictions:
+                for name, indices in joints.items():
+                    ordered = image_side_keypoints(keypoints) if name in image_side_labels else keypoints
+                    elements = []
+                    for label_id, index in indices.items():
+                        x, y, confidence = ordered[index]
                         visible = (confidence >= 0.5 and 0 <= x < width and 0 <= y < height
                                    and not ignored[int(y), int(x)])
                         elements.append(dict(label_id=label_id, points=[round(x, 2), round(y, 2)] if visible else [0, 0],
                                              outside=not visible))
                     if any(not point["outside"] for point in elements):
                         item["extra_shapes"].append(dict(type="skeleton", label=name, points=[], elements=elements))
+            if image_side_labels and predictions:
+                item["issues"].append({"location": "person", "reason": "Rà đúng người lái, R/L theo phía ảnh và Visible/Occluded/Outside. Điểm yếu được để Outside để kiểm tra."})
         item["extra_shapes"], rejected = filter_double_white(item["extra_shapes"], width)
         if rejected:
             message = f"Đưa {rejected} đề xuất lane/double white vào review vì thiếu cặp song song rõ hoặc trùng vạch đơn."
@@ -200,7 +252,7 @@ def make_review(images, output, destination, mode, guideline, prompts, emit, *,
 
 def write_review_html(output, frames, originals, labels, shapes, mode, job_url, skipped, *, reference=None):
     titles = {"bbox": "YOLO BBox", SAM3_BBOX: "SAM 3 BBox", "segmentation": "SAM 3 Polygon",
-              SAM3_MIXED: "SAM 3 và Pose"}
+              SAM3_MIXED: "SAM 3 và Pose", FACE50_MODE: "Face Landmark 50", HUMANPOSE17: "HumanPose 17 (person)"}
     title = titles[mode]
     by_id = {label["id"]: label for label in labels.values()}
     by_frame = {item["frame"]: [] for item in frames}

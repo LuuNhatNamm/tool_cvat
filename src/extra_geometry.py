@@ -88,19 +88,65 @@ def centerlines(region, left, top):
 COCO_JOINTS = ("nose", "left_eye", "right_eye", "left_ear", "right_ear", "left_shoulder", "right_shoulder",
                "left_elbow", "right_elbow", "left_wrist", "right_wrist", "left_hip", "right_hip",
                "left_knee", "right_knee", "left_ankle", "right_ankle")
+HUMANPOSE17 = "humanpose17"
+
+
+def numbered_pose(label):
+    children = label.get("sublabels") or []
+    numbers = [re.fullmatch(r"(?:(?:point|kp|keypoint|landmark)[_ -]?)?(\d{1,2})",
+                            child["name"].strip().lower()) for child in children]
+    if not any(numbers):
+        return False
+    if not all(numbers) or {int(match[1]) for match in numbers} != set(range(1, 18)) or len(children) != 17:
+        raise ValueError(f"Skeleton {label['name']} cần đủ điểm HumanPose 1–17, mỗi số xuất hiện một lần.")
+    return True
 
 
 def joint_indices(label):
     children = label.get("sublabels") or []
+    numeric = numbered_pose(label)
     indices = {}
     for child in children:
         name = re.sub(r"[\s-]+", "_", child["name"].strip().lower())
-        if name not in COCO_JOINTS or child.get("type", "points") != "points":
+        if child.get("type", "points") != "points":
+            raise ValueError(f"Điểm {child['name']} của Skeleton {label['name']} cần kiểu points.")
+        if type(child.get("id")) is not int or child["id"] in indices:
+            raise ValueError(f"Skeleton {label['name']} có ID điểm thiếu hoặc trùng.")
+        if numeric:
+            number = int(re.search(r"\d+$", name)[0])
+            # Numeric HumanPose uses image-right for even IDs and image-left for odd IDs.
+            index = 0 if number == 1 else number if number % 2 == 0 else number - 2
+        elif name in COCO_JOINTS:
+            index = COCO_JOINTS.index(name)
+        else:
             raise ValueError(f"Skeleton {label['name']} có điểm {child['name']} ngoài bộ COCO Pose.")
-        indices[child["id"]] = COCO_JOINTS.index(name)
+        indices[child["id"]] = index
     if not indices or len(set(indices.values())) != len(children):
         raise ValueError(f"Skeleton {label['name']} cần các điểm COCO Pose có tên riêng trên CVAT.")
     return indices
+
+
+def humanpose17_indices(label):
+    indices = joint_indices(label)
+    if set(indices.values()) != set(range(17)):
+        raise ValueError(f"Skeleton {label['name']} cần đủ 17 điểm HumanPose.")
+    return indices
+
+
+def image_side_keypoints(keypoints):
+    """Put image-left joints in left COCO slots for the cabin guideline."""
+    points = np.asarray(keypoints, dtype=float).copy()
+    if points.shape != (17, 3) or not np.isfinite(points).all():
+        raise ValueError("YOLO Pose cần trả đúng 17 điểm hữu hạn với độ tin cậy.")
+    pairs = ((5, 6), (11, 12), (1, 2), (3, 4), (7, 8), (9, 10), (13, 14), (15, 16))
+    reliable = [(left, right) for left, right in pairs if min(points[[left, right], 2]) >= 0.5]
+    if reliable and points[reliable[0][0], 0] > points[reliable[0][1], 0]:
+        for left, right in pairs:
+            points[[left, right]] = points[[right, left]]
+    for left, right in reliable:
+        if points[left, 0] > points[right, 0]:
+            points[[left, right]] = points[[right, left]]
+    return points.tolist()
 
 
 def skeleton_edges(label):
@@ -125,8 +171,54 @@ class HumanPose:
             raise ValueError(f"Thiếu model pose tại {weights}.")
         from ultralytics import YOLO
         self.model = YOLO(str(weights), task="pose")
+        self.fallback_weights = weights.with_name("yolo11n-pose.pt") if weights.name != "yolo11n-pose.pt" else None
+        self.fallback = None
 
     def predict(self, image):
-        result = self.model.predict(image, imgsz=960, device="cpu", verbose=False)[0]
-        if result.keypoints is not None:
-            yield from result.keypoints.data.cpu().tolist()
+        result = self.model.predict(image, imgsz=960, conf=0.35, device="cpu", verbose=False)[0]
+        if result.keypoints is None:
+            return
+        points = result.keypoints.data.cpu().numpy().copy()
+        if not len(points) and self.fallback_weights and self.fallback_weights.is_file():
+            if self.fallback is None:
+                self.fallback = HumanPose(self.fallback_weights)
+            yield from self.fallback.predict(image)
+            return
+        rgb = np.asarray(image.convert("RGB"))
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+        if not len(points) or np.median(lab[:, :, 0]) >= 80:
+            yield from points.tolist()
+            return
+        # Compare the same dark frame under mild local contrast enhancement.
+        lab[:, :, 0] = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+        enhanced = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        comparison = self.model.predict(enhanced, imgsz=960, conf=0.35, device="cpu", verbose=False)[0]
+        if comparison.keypoints is None or not len(comparison.keypoints.data):
+            yield from points.tolist()
+            return
+        boxes = comparison.boxes.xyxy.cpu().numpy()
+        alternatives = comparison.keypoints.data.cpu().numpy()
+        used = set()
+        for index, box in enumerate(result.boxes.xyxy.cpu().numpy()):
+            overlap = np.maximum(0, np.minimum(box[2:], boxes[:, 2:]) - np.maximum(box[:2], boxes[:, :2]))
+            intersection = overlap.prod(axis=1)
+            area = np.maximum(0, box[2:] - box[:2]).prod()
+            other_area = np.maximum(0, boxes[:, 2:] - boxes[:, :2]).prod(axis=1)
+            iou = intersection / np.maximum(area + other_area - intersection, 1)
+            for taken in used:
+                iou[taken] = 0
+            match = int(iou.argmax())
+            if iou[match] < 0.5:
+                continue
+            used.add(match)
+            tolerance = max(12, 0.04 * np.linalg.norm(box[2:] - box[:2]))
+            for joint, alternate in zip(points[index], alternatives[match]):
+                if min(joint[2], alternate[2]) < 0.3:
+                    continue
+                if np.linalg.norm(joint[:2] - alternate[:2]) > tolerance:
+                    joint[2] = min(joint[2], alternate[2]) * 0.45
+                    continue
+                weights = np.square([joint[2], alternate[2]])
+                joint[:2] = np.average([joint[:2], alternate[:2]], axis=0, weights=weights)
+                joint[2] = min(joint[2], alternate[2])
+        yield from points.tolist()

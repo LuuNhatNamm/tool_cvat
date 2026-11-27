@@ -1,10 +1,14 @@
 """Read the selected CVAT job, build a review, and save that reviewed batch."""
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from cvat_bbox_agent import AgentError, MAX_BATCH_IMAGES, check_assignee
+from extra_geometry import HUMANPOSE17
+from face_landmark50 import FACE50_MODE, FACE_GROUPS, FaceLandmark50
+from road_day11 import runner as road_day11
 from job_preview import SAM3_BBOX, SAM3_MIXED, make_review, write_review_html
 from publish_cvat_review import label_map, prepare, publish, shape_key
 
@@ -25,6 +29,7 @@ class Review:
     guideline: object
     polygon_names: tuple
     shapes: list
+    road_proposals: list | None = None
 
 
 def batch_range(first, last):
@@ -50,7 +55,17 @@ def annotations_endpoint(cvat):
     return f"/api/jobs/{cvat.job_id}/annotations/"
 
 
+def selected_frames(cvat, first, last, *, job=None):
+    batch_range(first, last)
+    frames = cvat.frames(cvat.job() if job is None else job)
+    if last > len(frames):
+        raise AgentError(f"Job có {len(frames)} ảnh. Chọn khoảng trong danh sách ảnh của job.")
+    return dict(sorted(frames.items())[first - 1:last])
+
+
 def plan_shapes(review, existing):
+    if review.road_proposals is not None:
+        return road_day11.pending(review.road_proposals, existing), []
     shapes, updates, notes = prepare(review.output, review.frames, review.labels, existing,
                                      review.mode, review.destination, review.guideline,
                                      polygon_names=review.polygon_names, allow_unmarked_truncation=True)
@@ -67,12 +82,8 @@ def plan_shapes(review, existing):
 
 
 def preview_job(cvat, mode, output, emit, guideline, prompts, first, last, *, reference=None):
-    batch_range(first, last)
-    frames = cvat.frames(cvat.job())
-    if last > len(frames):
-        raise AgentError(f"Job có {len(frames)} ảnh. Chọn khoảng trong danh sách ảnh của job.")
-    selected = dict(sorted(frames.items())[first - 1:last])
-    shape_mode = "bbox" if mode == SAM3_BBOX else mode
+    selected = selected_frames(cvat, first, last)
+    shape_mode = "bbox" if mode == SAM3_BBOX else "segmentation" if mode in (FACE50_MODE, HUMANPOSE17) else mode
     polygon_names = tuple(prompts)
     if mode == SAM3_MIXED:
         if guideline.bbox and guideline.segmentation:
@@ -84,8 +95,17 @@ def preview_job(cvat, mode, output, emit, guideline, prompts, first, last, *, re
     review = Review(output, shape_mode, destination(cvat), selected, labels, guideline, polygon_names, [])
     emit("phase", ("Đang tạo bản xem trước trên máy", len(selected)))
     emit("log", f"Ảnh {first}–{last} · Frame CVAT {', '.join(map(str, selected))}.")
-    items, originals = make_review(job_images(cvat, selected), output, review.destination,
-                                   mode, guideline, prompts, emit, labels=labels)
+    use_face = any(name in FACE_GROUPS for name in guideline.extra.get("skeleton", {}).values())
+    if (mode == SAM3_MIXED and reference and reference.name in road_day11.REFERENCES
+            and road_day11.PACK.is_file()
+            and {Path(f["name"]).name for f in selected.values()} <= road_day11.load_pack().keys()):
+        emit("log", "Road Day 11 · Đang nạp đề xuất đã hiệu chỉnh theo task A.")
+        items, originals, review.road_proposals = road_day11.proposals(
+            selected, job_images(cvat, selected), labels, output, emit)
+    else:
+        with (FaceLandmark50() if use_face else nullcontext()) as face:
+            items, originals = make_review(job_images(cvat, selected), output, review.destination,
+                                           mode, guideline, prompts, emit, labels=labels, face=face)
     emit("phase", ("Đang đối chiếu annotation CVAT và xuất bản xem trước", 0))
     review.shapes, notes = plan_shapes(review, cvat.api(annotations_endpoint(cvat)))
     for message in notes:

@@ -1,0 +1,57 @@
+[
+  {
+    "id": 0,
+    "name": "Car",
+    "prompt": "passenger car including pickup truck"
+  },
+  {
+    "id": 1,
+    "name": "Bus",
+    "prompt": "bus or large passenger coach"
+  },
+  {
+    "id": 2,
+    "name": "Truck",
+    "prompt": "cargo truck or tractor cab"
+  },
+  {
+    "id": 3,
+    "name": "Other vehicle",
+    "prompt": "construction vehicle or trailer or motorized tricycle"
+  },
+  {
+    "id": 4,
+    "name": "Motorcycle",
+    "prompt": "parked motorcycle without a seated rider"
+  },
+  {
+    "id": 5,
+    "name": "Motorcyclist",
+    "prompt": "motorcycle together with all seated riders"
+  },
+  {
+    "id": 6,
+    "name": "Bicycle",
+    "prompt": "bicycle without a seated rider"
+  },
+  {
+    "id": 7,
+    "name": "Cyclist",
+    "prompt": "bicycle together with its seated rider"
+  },
+  {
+    "id": 8,
+    "name": "Pedestrian",
+    "prompt": "pedestrian not seated on a vehicle"
+  },
+  {
+    "id": 9,
+    "name": "Sign",
+    "prompt": "road traffic sign panel"
+  },
+  {
+    "id": 10,
+    "name": "Traffic light",
+    "prompt": "traffic signal housing"
+  }
+]

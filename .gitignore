@@ -6,6 +6,10 @@ __pycache__/
 .env
 .env.*
 /models/sam3/
+/models/face_landmarker.task
+/models/face50-runtime/
+/models/face50-litert-runtime/
+/models/pointpillars-nuscenes/*.pth
 *.csv
 *.pem
 *.key
@@ -15,3 +19,10 @@ __pycache__/
 /review*/
 /bbox-*.html
 /bbox-*.json
+/web/*.tar.gz
+/web/hosted/dist/
+/pointpillars_cvat/pointpillars-demo.zip
+/pointpillars_cvat/model/*.pth
+/models/pointpillars-kitti/samples/
+/models/pointpillars-kitti/*.pth
+/models/yolo11s-pose.pt

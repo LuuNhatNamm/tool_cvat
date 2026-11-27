@@ -37,7 +37,7 @@ PALETTE = {
 VOID = 255
 BBOX_CUES = {"person": "pedestrian", "rider": "rider", "traffic_light": "traffic light",
              "traffic_sign": "traffic sign"}
-PRIORITY_FRAMES = ()
+PRIORITY_FRAMES = (2, 4, 6, 11)
 STRUCTURAL_CLASSES = {name: list(PALETTE).index(name) for name in ("building", "pole")}
 CLASS_IDS = {name: i for i, name in enumerate(PALETTE)}
 
@@ -308,12 +308,13 @@ def main():
         if not stream.isatty() and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=ROOT / "bbox-review.html")
-    parser.add_argument("--output", type=Path, default=ROOT / "semantic-review")
+    parser.add_argument("--source", type=Path, default=ROOT / "bbox-job-222-yolo.html")
+    parser.add_argument("--output", type=Path, default=ROOT / "review-job-222-seg-refined")
     parser.add_argument("--checkpoint", type=Path, default=MODEL)
     parser.add_argument("--limit", type=int, default=5, help="số ảnh xử lý, tối đa 10")
     parser.add_argument("--frame", type=int, help="chỉ xử lý frame này trong nguồn ảnh")
     parser.add_argument("--mask-confidence", type=float, default=0.55)
+    parser.add_argument("--camera-profile", choices=("auto", "job-222", "none"), default="auto")
     parser.add_argument("--sam3", action="store_true", help="tinh chỉnh biên Polygon từ BBox YOLO bằng SAM 3")
     args = parser.parse_args()
     if not 1 <= args.limit <= MAX_BATCH_IMAGES or not 0 < args.mask_confidence <= 1:
@@ -325,16 +326,17 @@ def main():
     if not args.checkpoint.is_dir():
         parser.error(f"Thiếu checkpoint SegFormer tại {args.checkpoint}.")
 
-    camera_profile = False
+    job_222 = args.camera_profile == "job-222" or (
+        args.camera_profile == "auto" and args.source.resolve() == ROOT / "bbox-job-222-yolo.html")
     try:
-        generate_review(load_images(args.source), args.output, checkpoint=args.checkpoint, camera_profile=camera_profile,
+        generate_review(load_images(args.source), args.output, checkpoint=args.checkpoint, job_222=job_222,
                         frame=args.frame, limit=args.limit, mask_confidence=args.mask_confidence, use_sam3=args.sam3)
         print(args.output / "index.html")
     except ValueError as exc:
         parser.error(str(exc))
 
 
-def generate_review(images, output, *, checkpoint=MODEL, camera_profile=False, frame=None, limit=None,
+def generate_review(images, output, *, checkpoint=MODEL, job_222=False, frame=None, limit=None,
                     mask_confidence=0.55, progress=print, destination=None, guideline=None, use_sam3=False):
     import numpy as np
     from PIL import Image
@@ -352,7 +354,7 @@ def generate_review(images, output, *, checkpoint=MODEL, camera_profile=False, f
         with Image.open(BytesIO(data)) as file:
             image = file.convert("RGB")
         width, height = image.size
-        ignored = ego_mask(width, height, number, camera_profile)
+        ignored = ego_mask(width, height, number, job_222)
         detection = detector.predict_image(image)
         if not guideline:
             detection["issues"].extend(reviewed_corrections(detection["boxes"], data, ignored))
@@ -442,12 +444,12 @@ def generate_review(images, output, *, checkpoint=MODEL, camera_profile=False, f
             break
     if not frames:
         raise ValueError("Nguồn không có ảnh hoặc frame được chọn.")
-    priority = {number: i for i, number in enumerate(PRIORITY_FRAMES)} if camera_profile else {}
+    priority = {number: i for i, number in enumerate(PRIORITY_FRAMES)} if job_222 else {}
     ordered = sorted(frames, key=lambda f: (priority.get(f["frame"], len(priority)),
                                            -f["uncertain_pixels"] / (f["width"] * f["height"]), f["frame"]))
     order = [frame["frame"] for frame in ordered]
     report = {"class_ids": list(PALETTE), "palette": PALETTE, "void_id": VOID,
-              "camera_profile": "none", "review_order": order, "frames": frames}
+              "camera_profile": "job-222" if job_222 else "none", "review_order": order, "frames": frames}
     if destination is not None:
         report["destination"] = destination
     if guideline is not None:

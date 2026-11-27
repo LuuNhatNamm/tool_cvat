@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="vi">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Traffic Label · Annotation workspace</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header><a class="brand" href="/">tl<span>Traffic Label</span></a><span class="workspace-name">Instance segmentation workspace</span><button id="guide">Guideline</button><button id="cvat-open">Kết nối CVAT</button><button id="cvat-save" disabled>Lưu vùng lên CVAT</button><button class="primary" id="export">Xuất COCO JSON</button></header>
+<main>
+<aside class="left"><div class="section-head"><h2>Bộ ảnh</h2><span id="image-count">0 ảnh</span></div>
+<label class="upload">+ Thêm ảnh<input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple></label><p class="muted">JPG, PNG, WebP · tối đa 12 MB / ảnh</p>
+<div id="images"></div>
+<div class="section-head"><h2>Lớp gán nhãn</h2><button id="all">Chọn tất cả</button></div><div id="classes"></div>
+<section class="sam3-controls">
+<button id="sam3-open">Kết nối SAM 3 Hackathon</button>
+<p id="sam3-state" class="muted">Chưa kết nối model trên máy này</p>
+<label for="sam3-score">Ngưỡng score</label>
+<input id="sam3-score" type="number" min="0.1" max="0.95" step="0.05" value="0.5">
+<button class="primary run" id="sam3-run" disabled>Tạo đề xuất mask</button>
+</section>
+</aside>
+<section class="center"><div class="toolbar"><div><strong id="filename">Chưa chọn ảnh</strong><span id="dimensions"></span></div><div><button id="draw">Vẽ polygon</button><button id="finish" hidden>Hoàn tất</button><button id="cancel" hidden>Hủy nét</button><label>Mask <input id="opacity" type="range" min="0" max="0.8" step="0.05" value="0.4"></label></div></div>
+<div id="stage"><div id="empty"><div class="empty-mark">⌑</div><h1>Mỗi đối tượng.<br>Một instance.</h1><p>Tải ảnh hoặc kết nối job CVAT để bắt đầu<br>theo bộ 11 lớp giao thông.</p><label class="upload primary" for="files">Chọn ảnh từ máy</label></div><canvas id="canvas" hidden aria-label="Ảnh và mask gán nhãn"></canvas></div>
+<div class="statusbar"><span id="status" role="status" aria-live="polite">Sẵn sàng</span><span id="annotation-count">0 instance</span></div>
+</section>
+<aside class="right"><div class="section-head"><h2>Instances</h2><span id="review-state">Cần rà soát</span></div><p class="muted">Chọn lớp để sửa nhãn. Rà phần nhìn thấy và loại mask trùng trước khi xuất.</p><div id="instances"></div><div class="note"><strong>Quy tắc của bộ dữ liệu</strong><p>Xe máy có người ngồi → một Motorcyclist gồm cả xe và người.</p><p>Bán tải → Car. Rơ-moóc → Other vehicle.</p><p>Mask chỉ phủ phần nhìn thấy.</p></div></aside>
+</main>
+<dialog id="guideline"><div class="section-head"><h2>Guideline · 11 lớp</h2><button id="close-guide">Đóng</button></div><pre id="guide-text"></pre></dialog>
+<dialog id="cvat-dialog"><form id="cvat-form" class="cvat-form"><h2>Kết nối job CVAT</h2>
+<label>Link job<input id="cvat-url" type="url" placeholder="https://cvat.example.com/tasks/123/jobs/456" required></label>
+<label>Loại token<select id="cvat-auth"><option value="pat">Personal Access Token (Bearer)</option><option value="legacy">Token API cũ (Token)</option></select></label>
+<label>Access token<input id="cvat-token" type="password" autocomplete="off" required></label>
+<label>Organization slug<input id="cvat-org" placeholder="Để trống nếu workspace cá nhân"></label>
+<label>Từ ảnh<input id="cvat-first" type="number" value="1" min="1" required></label><label>Đến ảnh<input id="cvat-last" type="number" value="5" min="1" required></label>
+<p class="muted">Tối đa 10 ảnh mỗi lượt. Token chỉ giữ trong phiên trang và gửi qua máy chủ web đến CVAT bạn nhập. Kết nối cần tên miền HTTPS công khai. CVAT localhost dùng bản tool local.</p>
+<p id="cvat-message" role="status"></p><div><button type="button" id="cvat-close">Đóng</button><button type="submit" id="cvat-connect" class="primary">Tải job</button><button type="button" id="cvat-disconnect">Ngắt kết nối</button></div></form></dialog>
+<dialog id="sam3-dialog"><form id="sam3-form" class="cvat-form">
+<h2>Kết nối SAM 3 Hackathon</h2>
+<p>Mở <strong>Mo_SAM3_Hackathon_Cho_Web.cmd</strong> trên máy này rồi nhập mã hiện trong cửa sổ. Nếu trình duyệt hỏi quyền kết nối ứng dụng local, cho phép tại trang này.</p>
+<label>Mã kết nối SAM 3<input id="sam3-token" type="password" autocomplete="off" required></label>
+<p id="sam3-message" role="status"></p>
+<div><button type="button" id="sam3-close">Đóng</button><button type="submit" id="sam3-connect" class="primary">Kết nối</button><button type="button" id="sam3-disconnect">Ngắt kết nối</button></div>
+</form></dialog>
+<script src="/static/app.js"></script></body></html>

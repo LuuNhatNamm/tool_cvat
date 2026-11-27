@@ -6,13 +6,14 @@ from collections import defaultdict
 import csv
 from getpass import getpass
 from html import escape
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
 import sys
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from annotation_scope import ego_mask, filter_yolo, reviewed_corrections
@@ -48,7 +49,8 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(base, path, *, headers=None, payload=None, method="GET", image=False, local=False):
+def request(base, path, *, headers=None, payload=None, method="GET", image=False, local=False, direct=False,
+            byte_limit=None):
     headers = dict(headers or {})
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -56,14 +58,16 @@ def request(base, path, *, headers=None, payload=None, method="GET", image=False
     req = Request(base + path, data=body, headers=headers, method=method)
     # Never forward credentials or images to a redirect or a local HTTP proxy.
     handlers = [NoRedirect()]
-    if local:
+    if local or direct:
         handlers.append(ProxyHandler({}))
     streaming = local and path == "/api/chat" and payload.get("stream")
     try:
         with build_opener(*handlers).open(req, timeout=900 if streaming else 60) as response:
             if streaming:
                 return read_ollama_chat(response)
-            data = response.read()
+            data = response.read() if byte_limit is None else response.read(byte_limit + 1)
+            if byte_limit is not None and len(data) > byte_limit:
+                raise AgentError("Frame vượt kích thước tool hỗ trợ.")
             return (data, response.headers.get_content_type()) if image else json.loads(data)
     except HTTPError as exc:
         hint = ""
@@ -97,14 +101,35 @@ def read_ollama_chat(response):
     raise AgentError("Luồng kết quả từ Ollama đã đóng trước khi nhận đủ dữ liệu.")
 
 
+def local_server(server):
+    host = urlsplit(server).hostname or ""
+    try:
+        return ip_address(host).is_private or ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost" or host.endswith((".localhost", ".local", ".internal")) or "." not in host
+
+
 class CVAT:
-    def __init__(self, *, server=SERVER, organization=ORGANIZATION, task_id=TASK_ID, job_id=JOB_ID, token=None):
-        if not server or task_id <= 0 or job_id <= 0:
-            raise AgentError("Nhập link job trong Job Runner, hoặc đặt CVAT_SERVER, CVAT_TASK_ID và CVAT_JOB_ID khi dùng CLI.")
-        self.server, self.organization = server, organization
+    def __init__(self, *, server=SERVER, organization=ORGANIZATION, task_id=TASK_ID, job_id=JOB_ID,
+                 token=None, auth_type="pat", username=None, password=None):
+        if not server or task_id <= 0 or job_id == 0:
+            raise AgentError("Nhập link task/job hoặc cấu hình CVAT_SERVER, CVAT_TASK_ID và CVAT_JOB_ID cho CLI.")
+        self.server, self.organization = server.rstrip("/"), organization
         self.task_id, self.job_id = task_id, job_id
+        self.direct = local_server(self.server)
+        if auth_type not in ("pat", "legacy", "password"):
+            raise AgentError("Kiểu đăng nhập CVAT không được hỗ trợ.")
+        if auth_type == "password":
+            if not username or not password:
+                raise AgentError("Nhập tên đăng nhập và mật khẩu của máy chủ CVAT này.")
+            response = request(self.server, "/api/auth/login", method="POST", direct=self.direct,
+                               payload={"username": username, "password": password})
+            token = response.get("key")
+            if not token:
+                raise AgentError("Máy chủ chưa trả token đăng nhập. Chọn Personal Access Token nếu máy chủ yêu cầu PAT.")
+            auth_type = "legacy"
         legacy = None
-        use_local_credentials = token is None and server == SERVER
+        use_local_credentials = auth_type == "pat" and token is None and self.server == SERVER
         if use_local_credentials:
             token = os.getenv("CVAT_ACCESS_TOKEN")
             legacy = os.getenv("CVAT_LEGACY_TOKEN")
@@ -113,12 +138,12 @@ class CVAT:
         if use_local_credentials and not token and not legacy and sys.stdin is not None and sys.stdin.isatty():
             token = getpass("Nhập CVAT Personal Access Token (ký tự được ẩn): ").strip()
         if not token and not legacy:
-            raise AgentError("Đặt CVAT_ACCESS_TOKEN trong PowerShell trước khi chạy.")
-        self.headers = {"Authorization": f"Bearer {token}" if token else f"Token {legacy}"}
+            raise AgentError("Nhập token của máy chủ CVAT hoặc chọn đăng nhập bằng tài khoản và mật khẩu.")
+        self.headers = {"Authorization": f"Token {token or legacy}" if auth_type == "legacy" or not token else f"Bearer {token}"}
 
     def api(self, path, *, params=None, **kwargs):
         query = {**({"org": self.organization} if self.organization else {}), **(params or {})}
-        return request(self.server, path + "?" + urlencode(query), headers=self.headers, **kwargs)
+        return request(self.server, path + "?" + urlencode(query), headers=self.headers, direct=self.direct, **kwargs)
 
     def list(self, path, **filters):
         page = 1
@@ -129,14 +154,16 @@ class CVAT:
                 break
             page += 1
 
-    def job(self):
+    def job(self, *, dimension="2d"):
         job = self.api(f"/api/jobs/{self.job_id}")
         if job["id"] != self.job_id or job["task_id"] != self.task_id:
             raise AgentError(f"CVAT trả về job ngoài phạm vi task {self.task_id}, job {self.job_id}.")
         if job["stage"] != "annotation" or job.get("type", "annotation") != "annotation":
             raise AgentError(f"Job {self.job_id} phải thuộc stage annotation và loại annotation.")
-        if job.get("mode", "annotation") != "annotation" or job.get("dimension", "2d") != "2d":
-            raise AgentError("Tool hỗ trợ job ảnh 2D ở chế độ annotation.")
+        if job.get("mode", "annotation") != "annotation":
+            raise AgentError("Tool cần job ở chế độ annotation.")
+        if dimension and job.get("dimension", "2d") != dimension:
+            raise AgentError(f"Chế độ này cần job CVAT {dimension.upper()}.")
         return job
 
     def frames(self, job):
@@ -343,7 +370,7 @@ def preview(args, cvat, job, frames):
         print(f"Frame {number}: đang nhận diện bằng {args.model}…", flush=True)
         result = detector.predict(image, item) if detector is not None else predict(args.model, image, guideline)
         if detector is not None:
-            ignored = ego_mask(item["width"], item["height"], number, False)
+            ignored = ego_mask(item["width"], item["height"], number, job_222=True)
             result["issues"].extend(reviewed_corrections(result["boxes"], image, ignored))
             result["boxes"], item["excluded_boxes"] = filter_yolo(result["boxes"], ignored, image)
         item.update(boxes=[], issues=result["issues"])
@@ -372,8 +399,8 @@ def check_assignee(cvat, job):
     if job["state"] == "completed":
         raise AgentError("Job đã completed. Mở lại qua luồng CVAT nếu cần sửa.")
     user = cvat.api("/api/users/self")
-    if (job.get("assignee") or {}).get("id") != user["id"]:
-        raise AgentError("Tài khoản của token phải là assignee của job để ghi BBox.")
+    if not local_server(cvat.server) and (job.get("assignee") or {}).get("id") != user["id"]:
+        raise AgentError("Tài khoản đăng nhập phải là assignee của job này để lưu annotation.")
 
 
 def apply(args, cvat, job, frames):
@@ -413,7 +440,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     inspect = sub.add_parser("preview", help="nhận diện local và xuất JSON/HTML xem trước")
     inspect.add_argument("--model", default="yolo11n")
-    auto = sub.add_parser("run", help="chạy YOLO và ghi BBox vào job đã cấu hình trong một lệnh")
+    auto = sub.add_parser("run", help="chạy YOLO và ghi BBox vào job 222 trong một lệnh")
     auto.set_defaults(model="yolo11n")
     for command, default_limit in ((inspect, 1), (auto, 5)):
         command.add_argument("--frame", type=int, help="frame bắt đầu, dùng số frame của CVAT")

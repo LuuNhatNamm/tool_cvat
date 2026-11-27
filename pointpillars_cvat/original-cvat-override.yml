@@ -1,0 +1,10 @@
+services:
+  cvat_server:
+    environment:
+      CVAT_SERVERLESS: "1"
+      CVAT_NUCLIO_INVOKE_METHOD: dashboard
+      CVAT_NUCLIO_DEFAULT_TIMEOUT: "180"
+  cvat_worker_annotation:
+    environment:
+      CVAT_NUCLIO_INVOKE_METHOD: dashboard
+      CVAT_NUCLIO_DEFAULT_TIMEOUT: "180"

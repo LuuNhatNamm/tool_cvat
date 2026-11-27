@@ -19,7 +19,7 @@ class Sam3Concepts:
         self.torch = torch
         self.text_features = {}
 
-    def predict(self, image, prompts, score_threshold=0.5):
+    def predict(self, image, prompts, score_threshold=0.5, *, prompt_thresholds=None):
         inputs = self.processor(images=image, return_tensors="pt")
         with self.torch.inference_mode():
             vision = self.model.get_vision_features(pixel_values=inputs.pixel_values.to(dtype=self.model.dtype))
@@ -31,7 +31,8 @@ class Sam3Concepts:
                     ), text.attention_mask)
                 features, attention_mask = self.text_features[prompt]
                 outputs = self.model(vision_embeds=vision, text_embeds=features, attention_mask=attention_mask)
+                threshold = (prompt_thresholds or {}).get(prompt, score_threshold)
                 result = self.processor.post_process_instance_segmentation(
-                    outputs, threshold=score_threshold, mask_threshold=0.5, target_sizes=inputs.original_sizes.tolist()
+                    outputs, threshold=threshold, mask_threshold=0.5, target_sizes=inputs.original_sizes.tolist()
                 )[0]
                 yield prompt, result["masks"].cpu().numpy()

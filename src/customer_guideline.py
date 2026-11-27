@@ -39,6 +39,15 @@ def read_reference(path, semantic_classes):
     path = Path(path)
     if path.suffix.lower() == ".md":
         text = path.read_text(encoding="utf-8-sig")
+        if path.name == "guideline_road_v1.0.md" and text.startswith("# Guideline Road v1.0"):
+            # The lab supplies a human-readable label table. Use its shape types
+            # and the installed runner profile solely for its SAM prompt strings.
+            rows = dict(re.findall(r"^\| `(\w+)` \| (polyline|polygon|rectangle)\b", text, re.M))
+            profile = Path(__file__).resolve().parents[1] / "data" / "Guideline_Day11_CVAT_Job_Runner.md"
+            config = read_config(profile.read_text(encoding="utf-8-sig"))
+            if rows != {name: spec["shape"] for name, spec in config["labels"].items()}:
+                raise ValueError("Bảng nhãn trong Road v1.0 khác cấu hình của Job Runner.")
+            return parse_v2(path.name, text, config)
         if not re.search(r"^```cvat-guideline\b", text, re.M):
             return GuidelineReference(path.name, text, {})
         config = read_config(text)
